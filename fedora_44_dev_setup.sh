@@ -52,6 +52,54 @@ log()  { echo -e "${GREEN}[+]${NC} $1"; }
 warn() { echo -e "${YELLOW}[!]${NC} $1"; }
 err()  { echo -e "${RED}[x]${NC} $1"; }
 
+try() {
+    "$@"
+    local status=$?
+
+    if [ "$status" -ne 0 ]; then
+        warn "Command failed with status $status; continuing: $*"
+    fi
+
+    return 0
+}
+
+run_step() {
+    local step_name="$1"
+    shift
+    local shell_opts="$-"
+
+    log "$step_name"
+    set +e
+    "$@"
+    local status=$?
+    case "$shell_opts" in
+        *e*) set -e ;;
+    esac
+
+    if [ "$status" -eq 0 ]; then
+        return 0
+    fi
+
+    warn "$step_name failed with status $status; continuing with the next step."
+    return 0
+}
+
+install_dnf_group() {
+    local group="$1"
+    try sudo dnf group install -y "$group"
+}
+
+install_dnf_package() {
+    local package="$1"
+
+    if rpm -q "$package" >/dev/null 2>&1; then
+        echo "$package is already installed; skipping."
+        return 0
+    fi
+
+    try sudo dnf install -y "$package"
+}
+
 require_non_root_user() {
     if [ "$EUID" -eq 0 ]; then
         err "Do not run this script with sudo."
@@ -76,44 +124,68 @@ start_sudo_session() {
 
 
 setup_rpm_fusion() {
-    sudo dnf install -y \
+    try sudo dnf install -y \
         https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm \
         https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-$(rpm -E %fedora).noarch.rpm
-    sudo dnf config-manager setopt fedora-cisco-openh264.enabled=1
-    sudo dnf update @core -y
+    try sudo dnf config-manager setopt fedora-cisco-openh264.enabled=1
+    try sudo dnf update @core -y
 }
 
 install_media_codecs() {
-    sudo dnf swap -y ffmpeg-free ffmpeg --allowerasing
-    sudo dnf update -y @multimedia --setopt="install_weak_deps=False" --exclude=PackageKit-gstreamer-plugin
+    try sudo dnf swap -y ffmpeg-free ffmpeg --allowerasing
+    try sudo dnf update -y @multimedia --setopt="install_weak_deps=False" --exclude=PackageKit-gstreamer-plugin
     # TODO: LPM - For Intel only, if using another vendor change this https://rpmfusion.org/Howto/Multimedia
-    sudo dnf install -y intel-media-driver
+    install_dnf_package intel-media-driver
 }
 
 install_oh_my_bash() {
     echo "Installing Oh-My-Bash..."
     if [ ! -d "$HOME/.oh-my-bash" ]; then
-        OSH_UNATTENDED=1 bash -c "$(wget https://raw.githubusercontent.com/ohmybash/oh-my-bash/master/tools/install.sh -O -)"
+        if wget -O /tmp/oh-my-bash-install.sh https://raw.githubusercontent.com/ohmybash/oh-my-bash/master/tools/install.sh; then
+            try env OSH_UNATTENDED=1 bash /tmp/oh-my-bash-install.sh
+            try rm /tmp/oh-my-bash-install.sh
+        else
+            warn "Unable to download Oh-My-Bash installer; continuing."
+        fi
     else
         echo "Oh My Bash already exists; skipping install."
     fi
-    sed -i 's/^OSH_THEME=".*"/OSH_THEME="powerline-multiline"/' ~/.bashrc
+    try sed -i 's/^OSH_THEME=".*"/OSH_THEME="powerline-multiline"/' ~/.bashrc
 }
 
 install_dnf_packages() {
     echo "Installing DNF packages..."
-    sudo dnf group install -y development-tools
-    sudo dnf group install -y cosmic-desktop
-    sudo dnf install -y \
-        akmod-nvidia \
-        golang \
-        7zip \
-        glibc libgcc ca-certificates openssl-libs libstdc++ libicu tzdata krb5-libs \
-        dotnet-runtime-8.0 \
-        vlc \
-        obs-studio \
-        python3.11 \
+    local package
+    local dnf_groups=(
+        development-tools
+        cosmic-desktop
+    )
+    local dnf_packages=(
+        akmod-nvidia
+        golang
+        7zip
+        glibc
+        libgcc
+        ca-certificates
+        openssl-libs
+        libstdc++
+        libicu
+        tzdata
+        krb5-libs
+        dotnet-runtime-8.0
+        vlc
+        obs-studio
+        python3.11
         wget
+    )
+
+    for package in "${dnf_groups[@]}"; do
+        install_dnf_group "$package"
+    done
+
+    for package in "${dnf_packages[@]}"; do
+        install_dnf_package "$package"
+    done
 }
 
 generate_ssh_key() {
@@ -123,43 +195,53 @@ generate_ssh_key() {
     fi
 
     echo "Generating SSH key pair..."
-    mkdir -p "$HOME/.ssh"
-    ssh-keygen -t ed25519 -N "" -f "$HOME/.ssh/id_ed25519" >/dev/null
+    try mkdir -p "$HOME/.ssh"
+    try ssh-keygen -t ed25519 -N "" -f "$HOME/.ssh/id_ed25519" >/dev/null
 }
 
 install_docker() {
     echo "Installing Docker..."
-    sudo dnf -y install dnf-plugins-core
-    sudo dnf config-manager addrepo --from-repofile=https://download.docker.com/linux/fedora/docker-ce.repo
-    sudo dnf install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-    sudo systemctl enable --now docker
-    sudo groupadd docker || true
-    sudo usermod -aG docker "$USER"
-    sudo systemctl enable containerd.service
+    if command -v docker >/dev/null 2>&1; then
+        echo "Docker is already available; skipping package install."
+    else
+        install_dnf_package dnf-plugins-core
+        try sudo dnf config-manager addrepo --from-repofile=https://download.docker.com/linux/fedora/docker-ce.repo
+        install_dnf_package docker-ce
+        install_dnf_package docker-ce-cli
+        install_dnf_package containerd.io
+        install_dnf_package docker-buildx-plugin
+        install_dnf_package docker-compose-plugin
+    fi
+
+    try sudo systemctl enable --now docker
+    sudo groupadd docker 2>/dev/null || true
+    try sudo usermod -aG docker "$USER"
+    try sudo systemctl enable containerd.service
 }
 
 install_lazydocker() {
     echo "Installing Lazy Docker..."
     (
         mkdir -p "$HOME/lazydocker"
-        cd "$HOME/lazydocker"
-        wget -O "lazydocker_${LAZYDOCKER_VERSION}_Linux_x86_64.tar.gz" "https://github.com/jesseduffield/lazydocker/releases/download/v${LAZYDOCKER_VERSION}/lazydocker_${LAZYDOCKER_VERSION}_Linux_x86_64.tar.gz"
-        tar -xvf "lazydocker_${LAZYDOCKER_VERSION}_Linux_x86_64.tar.gz"
-        rm "lazydocker_${LAZYDOCKER_VERSION}_Linux_x86_64.tar.gz"
+        cd "$HOME/lazydocker" || exit 0
+        local tarball="lazydocker_${LAZYDOCKER_VERSION}_Linux_x86_64.tar.gz"
+        try wget -O "$tarball" "https://github.com/jesseduffield/lazydocker/releases/download/v${LAZYDOCKER_VERSION}/lazydocker_${LAZYDOCKER_VERSION}_Linux_x86_64.tar.gz"
+        [ -s "$tarball" ] && try tar -xvf "$tarball"
+        [ -f "$tarball" ] && try rm "$tarball"
     )
 }
 
 install_openjdk() {
     echo "Installing OpenJDK ${OPENJDK_VERSION} (Eclipse Temurin)..."
     (
-        mkdir -p "$HOME/java"
-        cd "$HOME/java"
+        try mkdir -p "$HOME/java"
+        cd "$HOME/java" || exit 0
         # Temurin's URL-encoded "+" is "%2B"
         local encoded_build="${OPENJDK_TEMURIN_BUILD/+/%2B}"
         local tarball="OpenJDK21U-jdk_x64_linux_hotspot_${OPENJDK_TEMURIN_BUILD/+/_}.tar.gz"
-        wget -O "${tarball}" "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-${encoded_build}/${tarball}"
-        tar -xvf "${tarball}"
-        rm "${tarball}"
+        try wget -O "${tarball}" "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-${encoded_build}/${tarball}"
+        [ -s "$tarball" ] && try tar -xvf "${tarball}"
+        [ -f "$tarball" ] && try rm "${tarball}"
     )
 }
 
@@ -167,20 +249,27 @@ install_jetbrains_toolbox() {
     echo "Installing Jetbrains Toolbox..."
     (
         mkdir -p "$HOME/jetbrains-toolbox"
-        cd "$HOME/jetbrains-toolbox"
-        wget -O "jetbrains-toolbox-${JETBRAINS_TOOLBOX_VERSION}.tar.gz" "https://download.jetbrains.com/toolbox/jetbrains-toolbox-${JETBRAINS_TOOLBOX_VERSION}.tar.gz"
-        tar -xvf "jetbrains-toolbox-${JETBRAINS_TOOLBOX_VERSION}.tar.gz"
-        rm "jetbrains-toolbox-${JETBRAINS_TOOLBOX_VERSION}.tar.gz"
+        cd "$HOME/jetbrains-toolbox" || exit 0
+        local tarball="jetbrains-toolbox-${JETBRAINS_TOOLBOX_VERSION}.tar.gz"
+        try wget -O "$tarball" "https://download.jetbrains.com/toolbox/jetbrains-toolbox-${JETBRAINS_TOOLBOX_VERSION}.tar.gz"
+        [ -s "$tarball" ] && try tar -xvf "$tarball"
+        [ -f "$tarball" ] && try rm "$tarball"
     )
 }
 
 install_nvm() {
     echo "Installing Node Version Manager..."
     if [ ! -d "$HOME/.nvm/.git" ]; then
-        git clone https://github.com/nvm-sh/nvm.git "$HOME/.nvm"
+        try git clone https://github.com/nvm-sh/nvm.git "$HOME/.nvm"
     fi
-    git -C "$HOME/.nvm" fetch --tags
-    git -C "$HOME/.nvm" checkout "$NVM_VERSION"
+
+    if [ -d "$HOME/.nvm/.git" ]; then
+        try git -C "$HOME/.nvm" fetch --tags
+        try git -C "$HOME/.nvm" checkout "$NVM_VERSION"
+    else
+        warn "NVM repository is not available; continuing."
+    fi
+
     export NVM_DIR="$HOME/.nvm"
     [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
 }
@@ -189,10 +278,11 @@ install_neovim() {
     echo "Installing Neovim..."
     (
         mkdir -p "$HOME/nvim"
-        cd "$HOME/nvim"
-        wget -O nvim-linux-x86_64.tar.gz "https://github.com/neovim/neovim/releases/download/${NEOVIM_VERSION}/nvim-linux-x86_64.tar.gz"
-        tar -xvf nvim-linux-x86_64.tar.gz
-        rm nvim-linux-x86_64.tar.gz
+        cd "$HOME/nvim" || exit 0
+        local tarball="nvim-linux-x86_64.tar.gz"
+        try wget -O "$tarball" "https://github.com/neovim/neovim/releases/download/${NEOVIM_VERSION}/nvim-linux-x86_64.tar.gz"
+        [ -s "$tarball" ] && try tar -xvf "$tarball"
+        [ -f "$tarball" ] && try rm "$tarball"
     )
 }
 
@@ -200,10 +290,10 @@ install_nerdfonts() {
     echo "Installing Nerdfonts Roboto Mono..."
     (
         mkdir -p "$HOME/.local/share/fonts/roboto-mono"
-        cd "$HOME/.local/share/fonts/roboto-mono"
-        wget -O RobotoMono.zip "https://github.com/ryanoasis/nerd-fonts/releases/download/${NERDFONTS_VERSION}/RobotoMono.zip"
-        7z x RobotoMono.zip
-        rm RobotoMono.zip
+        cd "$HOME/.local/share/fonts/roboto-mono" || exit 0
+        try wget -O RobotoMono.zip "https://github.com/ryanoasis/nerd-fonts/releases/download/${NERDFONTS_VERSION}/RobotoMono.zip"
+        [ -s RobotoMono.zip ] && try 7z x RobotoMono.zip
+        [ -f RobotoMono.zip ] && try rm RobotoMono.zip
     )
 }
 
@@ -234,90 +324,134 @@ EOF
 
 install_node_lts() {
     echo "Installing Node LTS..."
-    nvm install --lts
+    if command -v nvm >/dev/null 2>&1; then
+        try nvm install --lts
+    else
+        warn "nvm is not available; continuing."
+    fi
 }
 
 install_nvchad() {
     echo "Installing NvChad Neovim Config..."
     if [ ! -d "$HOME/.config/nvim/.git" ]; then
-        git clone https://github.com/NvChad/starter "$HOME/.config/nvim"
+        try git clone https://github.com/NvChad/starter "$HOME/.config/nvim"
     else
         echo "NvChad config already exists; skipping clone."
     fi
-    nvim --headless "+Lazy! sync" +qa
+
+    if command -v nvim >/dev/null 2>&1; then
+        try nvim --headless "+Lazy! sync" +qa
+    else
+        warn "nvim is not available; continuing."
+    fi
 }
 
 install_global_npm_packages() {
     echo "Installing Global Javascript Dependencies..."
-    npm install -g \
-        @angular/cli \
-        nx \
-        "pnpm@${PNPM_VERSION}" \
-        typescript \
-        typescript-language-server \
-        svelte-language-server \
+    local package
+    local npm_packages=(
+        @angular/cli
+        nx
+        "pnpm@${PNPM_VERSION}"
+        typescript
+        typescript-language-server
+        svelte-language-server
         @angular/language-server
+    )
+
+    if ! command -v npm >/dev/null 2>&1; then
+        warn "npm is not available; continuing."
+        return 0
+    fi
+
+    for package in "${npm_packages[@]}"; do
+        try npm install -g "$package"
+    done
 }
 
 install_flatpak_apps() {
     echo "Installing Flatpak applications..."
-    flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-    flatpak install -y flathub \
-        com.vscodium.codium \
-        com.brave.Browser \
-        io.dbeaver.DBeaverCommunity \
-        com.github.tchx84.Flatseal \
-        org.flameshot.Flameshot \
-        md.obsidian.Obsidian \
-        com.slack.Slack \
-        org.chromium.Chromium \
+    flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo || warn "Unable to add Flathub remote; continuing."
+
+    local app
+    local flatpak_apps=(
+        com.vscodium.codium
+        com.brave.Browser
+        io.dbeaver.DBeaverCommunity
+        com.github.tchx84.Flatseal
+        org.flameshot.Flameshot
+        md.obsidian.Obsidian
+        com.slack.Slack
+        org.chromium.Chromium
         com.github.IsmaelMartinez.teams_for_linux
+    )
+
+    for app in "${flatpak_apps[@]}"; do
+        if flatpak info "$app" >/dev/null 2>&1; then
+            echo "$app is already installed; skipping."
+            continue
+        fi
+
+        flatpak install -y flathub "$app" || warn "Unable to install $app; continuing."
+    done
 }
 
 configure_neovim_plugins() {
     echo "Configuring Neovim..."
-    nvim --headless -c "TSInstall c angular bash cmake css dockerfile dot gitignore go java javascript json lua make markdown nginx php python toml tsx typescript yaml vue" -c "q"
-    nvim --headless -c "MasonInstall svelte-language-server vue-language-server yaml-language-server angular-language-server cpplint cpptools css-lsp docker-language-server dockerfile-language-server gh-actions-language-server gopls go-debug-adapter jsonlint lua-language-server nginx-language-server nxls pyright" -c "q"
+    if ! command -v nvim >/dev/null 2>&1; then
+        warn "nvim is not available; continuing."
+        return 0
+    fi
+
+    try nvim --headless -c "TSInstall c angular bash cmake css dockerfile dot gitignore go java javascript json lua make markdown nginx php python toml tsx typescript yaml vue" -c "q"
+    try nvim --headless -c "MasonInstall svelte-language-server vue-language-server yaml-language-server angular-language-server cpplint cpptools css-lsp docker-language-server dockerfile-language-server gh-actions-language-server gopls go-debug-adapter jsonlint lua-language-server nginx-language-server nxls pyright" -c "q"
 }
 
 enable_hyprland_copr() {
     log "Enabling Hyprland COPR repository..."
-    sudo dnf -y install dnf-plugins-core
-    sudo dnf -y copr enable mineiro/hyprland
+    install_dnf_package dnf-plugins-core
+    try sudo dnf -y copr enable mineiro/hyprland
 }
 
 install_hyprland_packages() {
     log "Installing Hyprland and companion packages..."
-    enable_hyprland_copr
-    sudo dnf install -y \
-        hyprland \
-        hyprlock \
-        hyprpaper \
-        xdg-desktop-portal-hyprland \
-        waybar \
-        wofi \
-        swaync \
-        mako \
-        swaybg \
-        grim \
-        slurp \
-        wl-clipboard \
-        playerctl \
-        brightnessctl \
-        pavucontrol \
-        pipewire \
-        wireplumber \
-        NetworkManager \
-        network-manager-applet \
-        nm-connection-editor \
-        blueman \
-        wlogout \
-        kitty \
-        thunar \
-        tuned \
-        jq \
-        python3 \
+    local package
+    local hyprland_packages=(
+        hyprland
+        hyprlock
+        hyprpaper
+        xdg-desktop-portal-hyprland
+        waybar
+        wofi
+        swaync
+        mako
+        swaybg
+        grim
+        slurp
+        wl-clipboard
+        playerctl
+        brightnessctl
+        pavucontrol
+        pipewire
+        wireplumber
+        NetworkManager
+        network-manager-applet
+        nm-connection-editor
+        blueman
+        wlogout
+        kitty
+        thunar
+        tuned
+        jq
+        python3
         flatpak
+    )
+
+    enable_hyprland_copr
+
+    for package in "${hyprland_packages[@]}"; do
+        install_dnf_package "$package"
+    done
 }
 
 deploy_hyprland_configs() {
@@ -1312,36 +1446,37 @@ print_hyprland_summary() {
 }
 
 main() {
-    set -eo pipefail
+    set +e
+    set -o pipefail
     require_non_root_user
     start_sudo_session
     cd "$HOME"
 
     echo "Updating system..."
-    sudo dnf update -y
+    try sudo dnf update -y
 
-    setup_rpm_fusion
-    install_media_codecs
-    install_dnf_packages
-    install_oh_my_bash
-    generate_ssh_key
-    install_docker
-    install_lazydocker
-    install_openjdk
-    install_jetbrains_toolbox
-    install_nvm
-    install_neovim
-    install_nerdfonts
-    configure_bashrc
-    install_node_lts
-    install_nvchad
-    install_global_npm_packages
-    install_flatpak_apps
-    configure_neovim_plugins
+    run_step "Setting up RPM Fusion" setup_rpm_fusion
+    run_step "Installing media codecs" install_media_codecs
+    run_step "Installing DNF packages" install_dnf_packages
+    run_step "Installing Oh-My-Bash" install_oh_my_bash
+    run_step "Generating SSH key" generate_ssh_key
+    run_step "Installing Docker" install_docker
+    run_step "Installing Lazy Docker" install_lazydocker
+    run_step "Installing OpenJDK" install_openjdk
+    run_step "Installing JetBrains Toolbox" install_jetbrains_toolbox
+    run_step "Installing NVM" install_nvm
+    run_step "Installing Neovim" install_neovim
+    run_step "Installing Nerd Fonts" install_nerdfonts
+    run_step "Configuring bashrc" configure_bashrc
+    run_step "Installing Node LTS" install_node_lts
+    run_step "Installing NvChad" install_nvchad
+    run_step "Installing global npm packages" install_global_npm_packages
+    run_step "Installing Flatpak applications" install_flatpak_apps
+    run_step "Configuring Neovim plugins" configure_neovim_plugins
 
     ### Hyprland Desktop Environment ###
-    install_hyprland_packages
-    deploy_hyprland_configs
+    run_step "Installing Hyprland packages" install_hyprland_packages
+    run_step "Deploying Hyprland configs" deploy_hyprland_configs
     print_hyprland_summary
 }
 
